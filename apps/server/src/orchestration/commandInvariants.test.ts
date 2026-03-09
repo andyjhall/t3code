@@ -11,9 +11,11 @@ import {
 import { Effect } from "effect";
 
 import {
+  findActiveProjectByWorkspaceRoot,
   findThreadById,
   listThreadsByProjectId,
   requireNonNegativeInteger,
+  requireWorkspaceRootAvailable,
   requireThread,
   requireThreadAbsent,
 } from "./commandInvariants.ts";
@@ -105,6 +107,7 @@ const messageSendCommand: OrchestrationCommand = {
 describe("commandInvariants", () => {
   it("finds threads by id and project", () => {
     expect(findThreadById(readModel, ThreadId.makeUnsafe("thread-1"))?.projectId).toBe("project-a");
+    expect(findActiveProjectByWorkspaceRoot(readModel, "/tmp/project-a")?.id).toBe("project-a");
     expect(findThreadById(readModel, ThreadId.makeUnsafe("missing"))).toBeUndefined();
     expect(
       listThreadsByProjectId(readModel, ProjectId.makeUnsafe("project-b")).map(
@@ -176,6 +179,40 @@ describe("commandInvariants", () => {
         }),
       ),
     ).rejects.toThrow("already exists");
+  });
+
+  it("requires workspace roots to be unique across active projects", async () => {
+    await expect(
+      Effect.runPromise(
+        requireWorkspaceRootAvailable({
+          readModel,
+          command: {
+            type: "project.create",
+            commandId: CommandId.makeUnsafe("cmd-4"),
+            projectId: ProjectId.makeUnsafe("project-c"),
+            title: "dup",
+            workspaceRoot: "/tmp/project-a",
+            defaultModel: "gpt-5-codex",
+            createdAt: now,
+          },
+          workspaceRoot: "/tmp/project-a",
+        }),
+      ),
+    ).rejects.toThrow("already registered");
+
+    await Effect.runPromise(
+      requireWorkspaceRootAvailable({
+        readModel,
+        command: {
+          type: "project.meta.update",
+          commandId: CommandId.makeUnsafe("cmd-5"),
+          projectId: ProjectId.makeUnsafe("project-a"),
+          workspaceRoot: "/tmp/project-a",
+        },
+        workspaceRoot: "/tmp/project-a",
+        excludedProjectId: ProjectId.makeUnsafe("project-a"),
+      }),
+    );
   });
 
   it("requires non-negative integers", async () => {

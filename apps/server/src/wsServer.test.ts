@@ -761,6 +761,86 @@ describe("WebSocket Server", () => {
     expectAvailableEditors((response.result as { availableEditors: unknown }).availableEditors);
   });
 
+  it("responds to server.openProject by creating a project and thread", async () => {
+    const workspaceRoot = makeTempDir("t3code-open-project-");
+    server = await createTestServer({ cwd: "/my/workspace" });
+    const addr = server.address();
+    const port = typeof addr === "object" && addr !== null ? addr.port : 0;
+
+    const ws = await connectWs(port);
+    connections.push(ws);
+    await waitForMessage(ws);
+
+    const response = await sendRequest(ws, WS_METHODS.serverOpenProject, {
+      workspaceRoot,
+    });
+    expect(response.error).toBeUndefined();
+    expect(response.result).toEqual(
+      expect.objectContaining({
+        projectId: expect.any(String),
+        threadId: expect.any(String),
+        workspaceRoot,
+        createdProject: true,
+      }),
+    );
+
+    const snapshotResponse = await sendRequest(ws, ORCHESTRATION_WS_METHODS.getSnapshot);
+    expect(snapshotResponse.error).toBeUndefined();
+    const snapshot = snapshotResponse.result as {
+      projects: Array<{ id: string; workspaceRoot: string }>;
+      threads: Array<{ id: string; projectId: string }>;
+    };
+    const result = response.result as { projectId: string; threadId: string };
+    expect(snapshot.projects).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          id: result.projectId,
+          workspaceRoot,
+        }),
+      ]),
+    );
+    expect(snapshot.threads).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          id: result.threadId,
+          projectId: result.projectId,
+        }),
+      ]),
+    );
+  });
+
+  it("responds to server.openProject by reusing the project and creating a new thread", async () => {
+    const workspaceRoot = makeTempDir("t3code-open-project-existing-");
+    server = await createTestServer({ cwd: "/my/workspace" });
+    const addr = server.address();
+    const port = typeof addr === "object" && addr !== null ? addr.port : 0;
+
+    const ws = await connectWs(port);
+    connections.push(ws);
+    await waitForMessage(ws);
+
+    const firstResponse = await sendRequest(ws, WS_METHODS.serverOpenProject, {
+      workspaceRoot,
+    });
+    const secondResponse = await sendRequest(ws, WS_METHODS.serverOpenProject, {
+      workspaceRoot,
+    });
+
+    expect(firstResponse.error).toBeUndefined();
+    expect(secondResponse.error).toBeUndefined();
+    expect(secondResponse.result).toEqual(
+      expect.objectContaining({
+        projectId: (firstResponse.result as { projectId: string }).projectId,
+        threadId: expect.any(String),
+        workspaceRoot,
+        createdProject: false,
+      }),
+    );
+    expect((secondResponse.result as { threadId: string }).threadId).not.toBe(
+      (firstResponse.result as { threadId: string }).threadId,
+    );
+  });
+
   it("bootstraps default keybindings file when missing", async () => {
     const stateDir = makeTempDir("t3code-state-bootstrap-keybindings-");
     const keybindingsPath = path.join(stateDir, "keybindings.json");

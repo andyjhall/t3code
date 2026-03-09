@@ -1,21 +1,27 @@
 import * as Http from "node:http";
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import { assert, it, vi } from "@effect/vitest";
+import { assert, it } from "@effect/vitest";
 import type { OrchestrationReadModel } from "@t3tools/contracts";
 import * as ConfigProvider from "effect/ConfigProvider";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Command from "effect/unstable/cli/Command";
 import { FetchHttpClient } from "effect/unstable/http";
-import { beforeEach } from "vitest";
+import { beforeEach, vi } from "vitest";
 import { NetService } from "@t3tools/shared/Net";
 
-import { CliConfig, recordStartupHeartbeat, t3Cli, type CliConfigShape } from "./main";
+vi.mock("./remoteControlClient", () => ({
+  resolveCliWorkspaceRoot: vi.fn(),
+  tryOpenProjectInRunningInstance: vi.fn(),
+}));
+
+import { CliConfig, recordStartupHeartbeat, t3AddCli, t3Cli, type CliConfigShape } from "./main";
 import { ServerConfig, type ServerConfigShape } from "./config";
 import { Open, type OpenShape } from "./open";
 import { ProjectionSnapshotQuery } from "./orchestration/Services/ProjectionSnapshotQuery";
 import { AnalyticsService } from "./telemetry/Services/AnalyticsService";
 import { Server, type ServerShape } from "./wsServer";
+import { resolveCliWorkspaceRoot, tryOpenProjectInRunningInstance } from "./remoteControlClient";
 
 const start = vi.fn(() => undefined);
 const stop = vi.fn(() => undefined);
@@ -59,7 +65,7 @@ const testLayer = Layer.mergeAll(
 const runCli = (
   args: ReadonlyArray<string>,
   env: Record<string, string> = { T3CODE_NO_BROWSER: "true" },
-) => {
+): Effect.Effect<void, unknown, never> => {
   const uniqueStateDir = `/tmp/t3-cli-state-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
   return Command.runWith(t3Cli, { version: "0.0.0-test" })(args).pipe(
     Effect.provide(
@@ -72,7 +78,26 @@ const runCli = (
         }),
       ),
     ),
-  );
+  ) as Effect.Effect<void, unknown, never>;
+};
+
+const runAddCli = (
+  args: ReadonlyArray<string>,
+  env: Record<string, string> = { T3CODE_NO_BROWSER: "true" },
+): Effect.Effect<void, unknown, never> => {
+  const uniqueStateDir = `/tmp/t3-cli-state-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+  return Command.runWith(t3AddCli, { version: "0.0.0-test" })(args).pipe(
+    Effect.provide(
+      ConfigProvider.layer(
+        ConfigProvider.fromEnv({
+          env: {
+            T3CODE_STATE_DIR: uniqueStateDir,
+            ...env,
+          },
+        }),
+      ),
+    ),
+  ) as Effect.Effect<void, unknown, never>;
 };
 
 beforeEach(() => {
@@ -81,6 +106,11 @@ beforeEach(() => {
   start.mockImplementation(() => undefined);
   stop.mockImplementation(() => undefined);
   findAvailablePort.mockImplementation((preferred: number) => Effect.succeed(preferred));
+  vi.mocked(resolveCliWorkspaceRoot).mockResolvedValue("/tmp");
+  vi.mocked(tryOpenProjectInRunningInstance).mockResolvedValue({
+    status: "unavailable",
+    reason: "manifest-missing",
+  });
 });
 
 it.layer(testLayer)("server CLI command", (it) => {
@@ -230,6 +260,35 @@ it.layer(testLayer)("server CLI command", (it) => {
       assert.equal(start.mock.calls.length, 1);
       assert.equal(resolvedConfig?.autoBootstrapProjectFromCwd, true);
       assert.equal(resolvedConfig?.logWebSocketEvents, false);
+    }),
+  );
+
+  it.effect("t3 add reuses a running instance without starting a server", () =>
+    Effect.gen(function* () {
+      vi.mocked(tryOpenProjectInRunningInstance).mockResolvedValue({
+        status: "connected",
+        result: {
+          projectId: "project-1",
+          threadId: "thread-1",
+          workspaceRoot: "/tmp/t3-added-project",
+          createdProject: true,
+        },
+      });
+
+      yield* runAddCli(["./repo"]);
+
+      assert.equal(start.mock.calls.length, 0);
+      assert.deepStrictEqual(vi.mocked(resolveCliWorkspaceRoot).mock.calls, [["./repo"]]);
+      assert.equal(vi.mocked(tryOpenProjectInRunningInstance).mock.calls.length, 1);
+    }),
+  );
+
+  it.effect("t3 add falls back to launching a bootstrapped server when no instance is running", () =>
+    Effect.gen(function* () {
+      yield* runAddCli(["./repo"]);
+
+      assert.equal(start.mock.calls.length, 1);
+      assert.equal(resolvedConfig?.autoBootstrapProjectFromCwd, true);
     }),
   );
 

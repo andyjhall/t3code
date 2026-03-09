@@ -349,6 +349,25 @@ describe("wsNativeApi", () => {
     });
   });
 
+  it("forwards open-project requests to the websocket server method", async () => {
+    requestMock.mockResolvedValue({
+      projectId: "project-1",
+      threadId: "thread-1",
+      workspaceRoot: "/tmp/project",
+      createdProject: true,
+    });
+    const { createWsNativeApi } = await import("./wsNativeApi");
+
+    const api = createWsNativeApi();
+    await api.server.openProject({
+      workspaceRoot: "/tmp/project",
+    });
+
+    expect(requestMock).toHaveBeenCalledWith(WS_METHODS.serverOpenProject, {
+      workspaceRoot: "/tmp/project",
+    });
+  });
+
   it("forwards full-thread diff requests to the orchestration websocket method", async () => {
     requestMock.mockResolvedValue({ diff: "patch" });
     const { createWsNativeApi } = await import("./wsNativeApi");

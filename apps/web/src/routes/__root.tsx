@@ -1,9 +1,10 @@
-import { ThreadId } from "@t3tools/contracts";
+import { ProjectId, ThreadId } from "@t3tools/contracts";
 import {
   Outlet,
   createRootRouteWithContext,
   type ErrorComponentProps,
   useNavigate,
+  useParams,
   useRouterState,
 } from "@tanstack/react-router";
 import { useEffect, useRef } from "react";
@@ -12,6 +13,7 @@ import { QueryClient, useQueryClient } from "@tanstack/react-query";
 import { APP_DISPLAY_NAME } from "../branding";
 import { Button } from "../components/ui/button";
 import { AnchoredToastProvider, ToastProvider, toastManager } from "../components/ui/toast";
+import { convertEmptyServerThreadToDraft } from "../lib/openProjectDraft";
 import { serverConfigQueryOptions, serverQueryKeys } from "../lib/serverReactQuery";
 import { readNativeApi } from "../nativeApi";
 import { useComposerDraftStore } from "../composerDraftStore";
@@ -50,11 +52,116 @@ function RootRouteView() {
     <ToastProvider>
       <AnchoredToastProvider>
         <EventRouter />
+        <DesktopMenuActionRouter />
+        <ActiveThreadProjectExpander />
         <DesktopProjectBootstrap />
         <Outlet />
       </AnchoredToastProvider>
     </ToastProvider>
   );
+}
+
+function DesktopMenuActionRouter() {
+  const navigate = useNavigate();
+  const syncServerReadModel = useStore((store) => store.syncServerReadModel);
+  const setProjectExpanded = useStore((store) => store.setProjectExpanded);
+  const setProjectDraftThreadId = useComposerDraftStore((store) => store.setProjectDraftThreadId);
+
+  useEffect(() => {
+    const onMenuAction = window.desktopBridge?.onMenuAction;
+    if (typeof onMenuAction !== "function") {
+      return;
+    }
+
+    const unsubscribe = onMenuAction((action) => {
+      if (action.type === "open-settings") {
+        void navigate({ to: "/settings" });
+        return;
+      }
+
+      if (action.type === "open-project") {
+        const api = readNativeApi();
+        if (!api) {
+          toastManager.add({
+            type: "error",
+            title: "Unable to open project",
+            description: "Native API unavailable.",
+          });
+          return;
+        }
+
+        void api.server
+          .openProject({ workspaceRoot: action.workspaceRoot })
+          .then(async (result) => {
+            const routeTarget = await convertEmptyServerThreadToDraft({
+              orchestration: api.orchestration,
+              threadId: ThreadId.makeUnsafe(result.threadId),
+              projectId: ProjectId.makeUnsafe(result.projectId),
+              syncServerReadModel,
+              setProjectDraftThreadId,
+            });
+            setProjectExpanded(routeTarget.projectId, true);
+            await navigate({ to: "/$threadId", params: { threadId: routeTarget.threadId } });
+          })
+          .catch((error: unknown) => {
+            toastManager.add({
+              type: "error",
+              title: "Unable to open project",
+              description: error instanceof Error ? error.message : String(error),
+            });
+          });
+        return;
+      }
+
+      if (action.type === "open-thread") {
+        const api = readNativeApi();
+        if (!api) {
+          void navigate({ to: "/$threadId", params: { threadId: action.threadId } });
+          return;
+        }
+
+        void convertEmptyServerThreadToDraft({
+          orchestration: api.orchestration,
+          threadId: ThreadId.makeUnsafe(action.threadId),
+          syncServerReadModel,
+          setProjectDraftThreadId,
+        })
+          .then(async (routeTarget) => {
+            setProjectExpanded(routeTarget.projectId, true);
+            await navigate({ to: "/$threadId", params: { threadId: routeTarget.threadId } });
+          })
+          .catch(() => navigate({ to: "/$threadId", params: { threadId: action.threadId } }));
+      }
+    });
+
+    return () => {
+      unsubscribe?.();
+    };
+  }, [navigate, setProjectDraftThreadId, setProjectExpanded, syncServerReadModel]);
+
+  return null;
+}
+
+function ActiveThreadProjectExpander() {
+  const routeThreadId = useParams({
+    strict: false,
+    select: (params) => (params.threadId ? ThreadId.makeUnsafe(params.threadId) : null),
+  });
+  const threads = useStore((store) => store.threads);
+  const setProjectExpanded = useStore((store) => store.setProjectExpanded);
+
+  useEffect(() => {
+    if (!routeThreadId) {
+      return;
+    }
+    const activeThread = threads.find((thread) => thread.id === routeThreadId);
+    if (!activeThread) {
+      return;
+    }
+    setProjectExpanded(activeThread.projectId, true);
+  }, [routeThreadId, setProjectExpanded, threads]);
+
+  return null;
 }
 
 function RootRouteErrorView({ error, reset }: ErrorComponentProps) {

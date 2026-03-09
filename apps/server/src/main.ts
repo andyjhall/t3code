@@ -7,8 +7,13 @@
  * @module CliConfig
  */
 import { Config, Data, Effect, FileSystem, Layer, Option, Path, Schema, ServiceMap } from "effect";
-import { Command, Flag } from "effect/unstable/cli";
+import { Argument, Command, Flag } from "effect/unstable/cli";
 import { NetService } from "@t3tools/shared/Net";
+import {
+  removeRunningInstanceManifestIfOwned,
+  resolveRunningInstanceManifestPath,
+  writeRunningInstanceManifest,
+} from "@t3tools/shared/runtimeControl";
 import {
   DEFAULT_PORT,
   resolveStaticDir,
@@ -26,6 +31,7 @@ import { Server } from "./wsServer";
 import { ServerLoggerLive } from "./serverLogger";
 import { AnalyticsServiceLayerLive } from "./telemetry/Layers/AnalyticsService";
 import { AnalyticsService } from "./telemetry/Services/AnalyticsService";
+import { resolveCliWorkspaceRoot, tryOpenProjectInRunningInstance } from "./remoteControlClient";
 
 export class StartupError extends Data.TaggedError("StartupError")<{
   readonly message: string;
@@ -41,6 +47,18 @@ interface CliInput {
   readonly noBrowser: Option.Option<boolean>;
   readonly authToken: Option.Option<string>;
   readonly autoBootstrapProjectFromCwd: Option.Option<boolean>;
+  readonly logWebSocketEvents: Option.Option<boolean>;
+}
+
+interface AddCliInput {
+  readonly path: string;
+  readonly mode: Option.Option<RuntimeMode>;
+  readonly port: Option.Option<number>;
+  readonly host: Option.Option<string>;
+  readonly stateDir: Option.Option<string>;
+  readonly devUrl: Option.Option<URL>;
+  readonly noBrowser: Option.Option<boolean>;
+  readonly authToken: Option.Option<string>;
   readonly logWebSocketEvents: Option.Option<boolean>;
 }
 
@@ -210,6 +228,13 @@ const isWildcardHost = (host: string | undefined): boolean =>
 const formatHostForUrl = (host: string): string =>
   host.includes(":") && !host.startsWith("[") ? `[${host}]` : host;
 
+const resolveManifestWsUrl = (config: ServerConfigShape): string => {
+  const host =
+    config.host && !isWildcardHost(config.host) ? formatHostForUrl(config.host) : "127.0.0.1";
+  const tokenQuery = config.authToken ? `/?token=${encodeURIComponent(config.authToken)}` : "";
+  return `ws://${host}:${config.port}${tokenQuery}`;
+};
+
 export const recordStartupHeartbeat = Effect.gen(function* () {
   const analytics = yield* AnalyticsService;
   const projectionSnapshotQuery = yield* ProjectionSnapshotQuery;
@@ -243,6 +268,8 @@ const makeServerProgram = (input: CliInput) =>
     yield* cliConfig.fixPath;
 
     const config = yield* ServerConfig;
+    const instanceId = crypto.randomUUID();
+    const startedAt = new Date().toISOString();
 
     if (!config.devUrl && !config.staticDir) {
       yield* Effect.logWarning(
@@ -254,6 +281,48 @@ const makeServerProgram = (input: CliInput) =>
     }
 
     yield* start;
+    if (config.mode === "web") {
+      const manifestPath = resolveRunningInstanceManifestPath(config.stateDir);
+      yield* Effect.acquireRelease(
+        Effect.promise(async () => {
+          await writeRunningInstanceManifest({
+            manifestPath,
+            manifest: {
+              version: 1,
+              instanceId,
+              mode: config.mode,
+              pid: process.pid,
+              startedAt,
+              stateDir: config.stateDir,
+              server: {
+                cwd: config.cwd,
+                wsUrl: resolveManifestWsUrl(config),
+              },
+            },
+          });
+          return true;
+        }).pipe(
+          Effect.catch((cause: unknown) =>
+            Effect.logWarning("failed to write running instance manifest", { cause }).pipe(
+              Effect.as(false),
+            ),
+          ),
+        ),
+        (registered) =>
+          registered
+            ? Effect.promise(() =>
+                removeRunningInstanceManifestIfOwned({
+                  manifestPath,
+                  instanceId,
+                }),
+              ).pipe(
+                Effect.catch((cause: unknown) =>
+                  Effect.logWarning("failed to remove running instance manifest", { cause }),
+                ),
+              )
+            : Effect.void,
+      );
+    }
     yield* Effect.forkChild(recordStartupHeartbeat);
 
     const localUrl = `http://localhost:${config.port}`;
@@ -281,6 +350,53 @@ const makeServerProgram = (input: CliInput) =>
 
     return yield* stopSignal;
   }).pipe(Effect.provide(LayerLive(input)));
+
+const runAddCommand = (input: AddCliInput) =>
+  Effect.gen(function* () {
+    const workspaceRoot = yield* Effect.promise(() => resolveCliWorkspaceRoot(input.path));
+    const stateDir = yield* resolveStateDir(Option.getOrUndefined(input.stateDir));
+    const remote = yield* Effect.promise(() =>
+      tryOpenProjectInRunningInstance({
+        stateDir,
+        workspaceRoot,
+      }),
+    );
+
+    if (remote.status === "connected") {
+      yield* Effect.logInfo("Opened project in running T3 instance", {
+        workspaceRoot: remote.result.workspaceRoot,
+        projectId: remote.result.projectId,
+        threadId: remote.result.threadId,
+        createdProject: remote.result.createdProject,
+      });
+      if (remote.focusError) {
+        yield* Effect.logWarning("opened project but could not focus desktop window", {
+          cause: remote.focusError,
+        });
+      }
+      return;
+    }
+
+    yield* Effect.logInfo("No running T3 instance found; starting a new instance", {
+      workspaceRoot,
+      reason: remote.reason,
+    });
+    yield* Effect.sync(() => {
+      process.chdir(workspaceRoot);
+    });
+
+    return yield* makeServerProgram({
+      mode: input.mode,
+      port: input.port,
+      host: input.host,
+      stateDir: input.stateDir,
+      devUrl: input.devUrl,
+      noBrowser: input.noBrowser,
+      authToken: input.authToken,
+      autoBootstrapProjectFromCwd: Option.some(true),
+      logWebSocketEvents: input.logWebSocketEvents,
+    });
+  });
 
 /**
  * These flags mirrors the environment variables and the config shape.
@@ -344,4 +460,19 @@ export const t3Cli = Command.make("t3", {
 }).pipe(
   Command.withDescription("Run the T3 Code server."),
   Command.withHandler((input) => Effect.scoped(makeServerProgram(input))),
+);
+
+export const t3AddCli = Command.make("add", {
+  path: Argument.string("path").pipe(Argument.withDescription("Folder path to open in T3 Code.")),
+  mode: modeFlag,
+  port: portFlag,
+  host: hostFlag,
+  stateDir: stateDirFlag,
+  devUrl: devUrlFlag,
+  noBrowser: noBrowserFlag,
+  authToken: authTokenFlag,
+  logWebSocketEvents: logWebSocketEventsFlag,
+}).pipe(
+  Command.withDescription("Open a folder in a running T3 instance, or start a new instance for it."),
+  Command.withHandler((input) => Effect.scoped(runAddCommand(input))),
 );

@@ -12,9 +12,12 @@ import type { Duplex } from "node:stream";
 import Mime from "@effect/platform-node/Mime";
 import {
   CommandId,
+  DEFAULT_MODEL_BY_PROVIDER,
   DEFAULT_PROVIDER_INTERACTION_MODE,
+  DEFAULT_RUNTIME_MODE,
   type ClientOrchestrationCommand,
   type OrchestrationCommand,
+  type OrchestrationReadModel,
   ORCHESTRATION_WS_CHANNELS,
   ORCHESTRATION_WS_METHODS,
   PROVIDER_SEND_TURN_MAX_IMAGE_BYTES,
@@ -191,6 +194,34 @@ function resolveWorkspaceWritePath(params: {
   });
 }
 
+function normalizeProjectWorkspaceRoot(params: {
+  workspaceRoot: string;
+  path: Path.Path;
+  fileSystem: FileSystem.FileSystem;
+}): Effect.Effect<string, RouteRequestError> {
+  return Effect.gen(function* () {
+    const normalizedWorkspaceRoot = params.path.resolve(
+      yield* expandHomePath(params.workspaceRoot.trim()).pipe(
+        Effect.provideService(Path.Path, params.path),
+      ),
+    );
+    const workspaceStat = yield* params.fileSystem
+      .stat(normalizedWorkspaceRoot)
+      .pipe(Effect.catch(() => Effect.succeed(null)));
+    if (!workspaceStat) {
+      return yield* new RouteRequestError({
+        message: `Project directory does not exist: ${normalizedWorkspaceRoot}`,
+      });
+    }
+    if (workspaceStat.type !== "Directory") {
+      return yield* new RouteRequestError({
+        message: `Project path is not a directory: ${normalizedWorkspaceRoot}`,
+      });
+    }
+    return normalizedWorkspaceRoot;
+  });
+}
+
 function stripRequestTag<T extends { _tag: string }>(body: T) {
   return Struct.omit(body, ["_tag"]);
 }
@@ -306,28 +337,14 @@ export const createServer = Effect.fn(function* (): Effect.fn.Return<
   const normalizeDispatchCommand = Effect.fnUntraced(function* (input: {
     readonly command: ClientOrchestrationCommand;
   }) {
-    const normalizeProjectWorkspaceRoot = Effect.fnUntraced(function* (workspaceRoot: string) {
-      const normalizedWorkspaceRoot = path.resolve(yield* expandHomePath(workspaceRoot.trim()));
-      const workspaceStat = yield* fileSystem
-        .stat(normalizedWorkspaceRoot)
-        .pipe(Effect.catch(() => Effect.succeed(null)));
-      if (!workspaceStat) {
-        return yield* new RouteRequestError({
-          message: `Project directory does not exist: ${normalizedWorkspaceRoot}`,
-        });
-      }
-      if (workspaceStat.type !== "Directory") {
-        return yield* new RouteRequestError({
-          message: `Project path is not a directory: ${normalizedWorkspaceRoot}`,
-        });
-      }
-      return normalizedWorkspaceRoot;
-    });
-
     if (input.command.type === "project.create") {
       return {
         ...input.command,
-        workspaceRoot: yield* normalizeProjectWorkspaceRoot(input.command.workspaceRoot),
+        workspaceRoot: yield* normalizeProjectWorkspaceRoot({
+          workspaceRoot: input.command.workspaceRoot,
+          path,
+          fileSystem,
+        }),
       } satisfies OrchestrationCommand;
     }
 
@@ -337,7 +354,11 @@ export const createServer = Effect.fn(function* (): Effect.fn.Return<
     ) {
       return {
         ...input.command,
-        workspaceRoot: yield* normalizeProjectWorkspaceRoot(input.command.workspaceRoot),
+        workspaceRoot: yield* normalizeProjectWorkspaceRoot({
+          workspaceRoot: input.command.workspaceRoot,
+          path,
+          fileSystem,
+        }),
       } satisfies OrchestrationCommand;
     }
 
@@ -418,6 +439,91 @@ export const createServer = Effect.fn(function* (): Effect.fn.Return<
         attachments: normalizedAttachments,
       },
     } satisfies OrchestrationCommand;
+  });
+
+  const openProject = Effect.fnUntraced(function* (workspaceRoot: string) {
+    const normalizedWorkspaceRoot = yield* normalizeProjectWorkspaceRoot({
+      workspaceRoot,
+      path,
+      fileSystem,
+    });
+    const defaultModel = DEFAULT_MODEL_BY_PROVIDER.codex;
+    const findProjectByWorkspaceRoot = (snapshot: OrchestrationReadModel) =>
+      snapshot.projects.find(
+        (project) =>
+          project.workspaceRoot === normalizedWorkspaceRoot && project.deletedAt === null,
+      );
+
+    const snapshot = yield* projectionReadModelQuery.getSnapshot();
+    const existingProject = findProjectByWorkspaceRoot(snapshot);
+    let projectId = existingProject?.id;
+    let projectDefaultModel = existingProject?.defaultModel ?? defaultModel;
+    let createdProject = false;
+
+    if (!existingProject) {
+      const createdProjectId = ProjectId.makeUnsafe(crypto.randomUUID());
+      projectId = createdProjectId;
+      projectDefaultModel = defaultModel;
+      const createdAt = new Date().toISOString();
+      yield* orchestrationEngine
+        .dispatch({
+          type: "project.create",
+          commandId: CommandId.makeUnsafe(crypto.randomUUID()),
+          projectId: createdProjectId,
+          title: path.basename(normalizedWorkspaceRoot) || "project",
+          workspaceRoot: normalizedWorkspaceRoot,
+          defaultModel,
+          createdAt,
+        })
+        .pipe(
+          Effect.tap(() => {
+            createdProject = true;
+            return Effect.void;
+          }),
+          Effect.catch((error: unknown) =>
+            projectionReadModelQuery.getSnapshot().pipe(
+              Effect.flatMap((nextSnapshot) => {
+                const concurrentProject = findProjectByWorkspaceRoot(nextSnapshot);
+                if (!concurrentProject) {
+                  return Effect.fail(error);
+                }
+                projectId = concurrentProject.id;
+                projectDefaultModel = concurrentProject.defaultModel ?? defaultModel;
+                return Effect.void;
+              }),
+            ),
+          ),
+        );
+    }
+
+    if (!projectId) {
+      return yield* new RouteRequestError({
+        message: `Failed to resolve a project for '${normalizedWorkspaceRoot}'.`,
+      });
+    }
+
+    const threadId = ThreadId.makeUnsafe(crypto.randomUUID());
+    const createdAt = new Date().toISOString();
+    yield* orchestrationEngine.dispatch({
+      type: "thread.create",
+      commandId: CommandId.makeUnsafe(crypto.randomUUID()),
+      threadId,
+      projectId,
+      title: "New thread",
+      model: projectDefaultModel,
+      interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+      runtimeMode: DEFAULT_RUNTIME_MODE,
+      branch: null,
+      worktreePath: null,
+      createdAt,
+    });
+
+    return {
+      projectId,
+      threadId,
+      workspaceRoot: normalizedWorkspaceRoot,
+      createdProject,
+    };
   });
 
   // HTTP server — serves static files or redirects to Vite dev server
@@ -654,7 +760,7 @@ export const createServer = Effect.fn(function* (): Effect.fn.Return<
         const createdAt = new Date().toISOString();
         bootstrapProjectId = ProjectId.makeUnsafe(crypto.randomUUID());
         const bootstrapProjectTitle = path.basename(cwd) || "project";
-        bootstrapProjectDefaultModel = "gpt-5-codex";
+        bootstrapProjectDefaultModel = DEFAULT_MODEL_BY_PROVIDER.codex;
         yield* orchestrationEngine.dispatch({
           type: "project.create",
           commandId: CommandId.makeUnsafe(crypto.randomUUID()),
@@ -666,7 +772,8 @@ export const createServer = Effect.fn(function* (): Effect.fn.Return<
         });
       } else {
         bootstrapProjectId = existingProject.id;
-        bootstrapProjectDefaultModel = existingProject.defaultModel ?? "gpt-5-codex";
+        bootstrapProjectDefaultModel =
+          existingProject.defaultModel ?? DEFAULT_MODEL_BY_PROVIDER.codex;
       }
 
       const existingThread = snapshot.threads.find(
@@ -683,7 +790,7 @@ export const createServer = Effect.fn(function* (): Effect.fn.Return<
           title: "New thread",
           model: bootstrapProjectDefaultModel,
           interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
-          runtimeMode: "full-access",
+          runtimeMode: DEFAULT_RUNTIME_MODE,
           branch: null,
           worktreePath: null,
           createdAt,
@@ -886,6 +993,11 @@ export const createServer = Effect.fn(function* (): Effect.fn.Return<
           providers: providerStatuses,
           availableEditors,
         };
+
+      case WS_METHODS.serverOpenProject: {
+        const body = stripRequestTag(request.body);
+        return yield* openProject(body.workspaceRoot);
+      }
 
       case WS_METHODS.serverUpsertKeybinding: {
         const body = stripRequestTag(request.body);

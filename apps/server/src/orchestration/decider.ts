@@ -11,6 +11,7 @@ import {
   requireProjectAbsent,
   requireThread,
   requireThreadAbsent,
+  requireWorkspaceRootAvailable,
 } from "./commandInvariants.ts";
 
 const nowIso = () => new Date().toISOString();
@@ -64,6 +65,11 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
         command,
         projectId: command.projectId,
       });
+      yield* requireWorkspaceRootAvailable({
+        readModel,
+        command,
+        workspaceRoot: command.workspaceRoot,
+      });
 
       return {
         ...withEventBase({
@@ -86,11 +92,19 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
     }
 
     case "project.meta.update": {
-      yield* requireProject({
+      const project = yield* requireProject({
         readModel,
         command,
         projectId: command.projectId,
       });
+      if (command.workspaceRoot !== undefined) {
+        yield* requireWorkspaceRootAvailable({
+          readModel,
+          command,
+          workspaceRoot: command.workspaceRoot,
+          excludedProjectId: project.id,
+        });
+      }
       const occurredAt = nowIso();
       return {
         ...withEventBase({

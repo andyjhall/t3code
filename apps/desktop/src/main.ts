@@ -3,16 +3,29 @@ import * as Crypto from "node:crypto";
 import * as FS from "node:fs";
 import * as OS from "node:os";
 import * as Path from "node:path";
+import net from "node:net";
 
 import { app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, protocol, shell } from "electron";
 import type { MenuItemConstructorOptions } from "electron";
 import * as Effect from "effect/Effect";
-import type { DesktopUpdateActionResult, DesktopUpdateState } from "@t3tools/contracts";
+import * as Schema from "effect/Schema";
+import {
+  DesktopControlCommand,
+  type DesktopAppAction,
+  type DesktopUpdateActionResult,
+  type DesktopUpdateState,
+} from "@t3tools/contracts";
 import { autoUpdater } from "electron-updater";
 
 import type { ContextMenuItem } from "@t3tools/contracts";
 import { NetService } from "@t3tools/shared/Net";
 import { RotatingFileSink } from "@t3tools/shared/logging";
+import {
+  removeRunningInstanceManifestIfOwned,
+  resolveDesktopControlSocketPath,
+  resolveRunningInstanceManifestPath,
+  writeRunningInstanceManifest,
+} from "@t3tools/shared/runtimeControl";
 import { showDesktopConfirmDialog } from "./confirmDialog";
 import { fixPath } from "./fixPath";
 import {
@@ -47,6 +60,7 @@ const UPDATE_INSTALL_CHANNEL = "desktop:update-install";
 const STATE_DIR =
   process.env.T3CODE_STATE_DIR?.trim() || Path.join(OS.homedir(), ".t3", "userdata");
 const DESKTOP_SCHEME = "t3";
+const EXTERNAL_URL_SCHEME = "t3code";
 const ROOT_DIR = Path.resolve(__dirname, "../../..");
 const isDevelopment = Boolean(process.env.VITE_DEV_SERVER_URL);
 const APP_DISPLAY_NAME = isDevelopment ? "T3 Code (Dev)" : "T3 Code (Alpha)";
@@ -257,6 +271,13 @@ let updateCheckInFlight = false;
 let updateDownloadInFlight = false;
 let updaterConfigured = false;
 let updateState: DesktopUpdateState = initialUpdateState();
+let desktopControlServer: net.Server | null = null;
+let appBootstrapped = false;
+const desktopInstanceId = Crypto.randomUUID();
+const desktopStartedAt = new Date().toISOString();
+const runningInstanceManifestPath = resolveRunningInstanceManifestPath(STATE_DIR);
+const desktopControlSocketPath = resolveDesktopControlSocketPath(STATE_DIR);
+const pendingDesktopActions: DesktopAppAction[] = [];
 
 function resolveUpdaterErrorContext(): DesktopUpdateErrorContext {
   if (updateDownloadInFlight) return "download";
@@ -467,7 +488,7 @@ function registerDesktopProtocol(): void {
   desktopProtocolRegistered = true;
 }
 
-function dispatchMenuAction(action: string): void {
+function dispatchMenuAction(action: DesktopAppAction): void {
   const existingWindow =
     BrowserWindow.getFocusedWindow() ?? mainWindow ?? BrowserWindow.getAllWindows()[0];
   const targetWindow = existingWindow ?? createWindow();
@@ -490,6 +511,182 @@ function dispatchMenuAction(action: string): void {
   }
 
   send();
+}
+
+function enqueueDesktopAction(action: DesktopAppAction): void {
+  if (!appBootstrapped) {
+    pendingDesktopActions.push(action);
+    return;
+  }
+  dispatchMenuAction(action);
+}
+
+function flushPendingDesktopActions(): void {
+  if (!appBootstrapped || pendingDesktopActions.length === 0) {
+    return;
+  }
+
+  const actions = pendingDesktopActions.splice(0, pendingDesktopActions.length);
+  for (const action of actions) {
+    dispatchMenuAction(action);
+  }
+}
+
+function parseDesktopActionFromExternalUrl(rawUrl: string): DesktopAppAction | null {
+  let parsedUrl: URL;
+  try {
+    parsedUrl = new URL(rawUrl);
+  } catch {
+    return null;
+  }
+
+  if (parsedUrl.protocol !== `${EXTERNAL_URL_SCHEME}:`) {
+    return null;
+  }
+
+  const actionName = (parsedUrl.hostname || parsedUrl.pathname.replace(/^\/+/, "")).trim();
+  if (actionName !== "add") {
+    return null;
+  }
+
+  const workspaceRoot = parsedUrl.searchParams.get("path")?.trim();
+  if (!workspaceRoot) {
+    return null;
+  }
+
+  return {
+    type: "open-project",
+    workspaceRoot,
+  };
+}
+
+function handleExternalUrl(rawUrl: string): boolean {
+  const action = parseDesktopActionFromExternalUrl(rawUrl);
+  if (!action) {
+    return false;
+  }
+
+  writeDesktopLogHeader(`received external url action type=${action.type} url=${rawUrl}`);
+  enqueueDesktopAction(action);
+  return true;
+}
+
+function extractExternalUrlsFromArgv(argv: ReadonlyArray<string>): string[] {
+  return argv.filter((value) => value.startsWith(`${EXTERNAL_URL_SCHEME}://`));
+}
+
+function focusExistingWindow(): void {
+  const window = BrowserWindow.getFocusedWindow() ?? mainWindow ?? BrowserWindow.getAllWindows()[0];
+  if (!window || window.isDestroyed()) {
+    return;
+  }
+
+  if (!window.isVisible()) {
+    window.show();
+  }
+  window.focus();
+}
+
+function registerExternalProtocolClient(): void {
+  try {
+    if (app.isPackaged) {
+      app.setAsDefaultProtocolClient(EXTERNAL_URL_SCHEME);
+      return;
+    }
+
+    if (process.platform === "win32") {
+      const appEntry = process.argv[1];
+      if (appEntry) {
+        app.setAsDefaultProtocolClient(EXTERNAL_URL_SCHEME, process.execPath, [Path.resolve(appEntry)]);
+      }
+      return;
+    }
+
+    app.setAsDefaultProtocolClient(EXTERNAL_URL_SCHEME);
+  } catch {
+    // Best effort protocol registration only.
+  }
+}
+
+async function writeDesktopRuntimeManifest(): Promise<void> {
+  if (!backendWsUrl) return;
+  await writeRunningInstanceManifest({
+    manifestPath: runningInstanceManifestPath,
+    manifest: {
+      version: 1,
+      instanceId: desktopInstanceId,
+      mode: "desktop",
+      pid: process.pid,
+      startedAt: desktopStartedAt,
+      stateDir: STATE_DIR,
+      server: {
+        cwd: resolveBackendCwd(),
+        wsUrl: backendWsUrl,
+      },
+      desktop: {
+        controlSocketPath: desktopControlSocketPath,
+      },
+    },
+  });
+}
+
+async function closeDesktopControlServer(): Promise<void> {
+  const server = desktopControlServer;
+  desktopControlServer = null;
+  if (!server) {
+    if (process.platform !== "win32") {
+      await FS.promises.rm(desktopControlSocketPath, { force: true }).catch(() => undefined);
+    }
+    return;
+  }
+
+  await new Promise<void>((resolve) => {
+    server.close(() => resolve());
+  });
+  if (process.platform !== "win32") {
+    await FS.promises.rm(desktopControlSocketPath, { force: true }).catch(() => undefined);
+  }
+}
+
+async function startDesktopControlServer(): Promise<void> {
+  if (desktopControlServer) return;
+  if (process.platform !== "win32") {
+    await FS.promises.rm(desktopControlSocketPath, { force: true }).catch(() => undefined);
+  }
+
+  const server = net.createServer((socket) => {
+    let data = "";
+
+    socket.setEncoding("utf8");
+    socket.on("data", (chunk) => {
+      data += chunk;
+    });
+    socket.on("end", () => {
+      const raw = data.trim();
+      if (!raw) return;
+      try {
+        const command = Schema.decodeUnknownSync(DesktopControlCommand)(JSON.parse(raw));
+        if (command.type === "focus-thread") {
+          dispatchMenuAction({
+            type: "open-thread",
+            threadId: command.threadId,
+          });
+        }
+      } catch {
+        // Ignore malformed control commands.
+      }
+    });
+  });
+
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(desktopControlSocketPath, () => {
+      server.removeListener("error", reject);
+      resolve();
+    });
+  });
+
+  desktopControlServer = server;
 }
 
 function handleCheckForUpdatesMenuClick(): void {
@@ -534,7 +731,7 @@ function configureApplicationMenu(): void {
         {
           label: "Settings...",
           accelerator: "CmdOrCtrl+,",
-          click: () => dispatchMenuAction("open-settings"),
+          click: () => dispatchMenuAction({ type: "open-settings" }),
         },
         { type: "separator" },
         { role: "services" },
@@ -558,7 +755,7 @@ function configureApplicationMenu(): void {
               {
                 label: "Settings...",
                 accelerator: "CmdOrCtrl+,",
-                click: () => dispatchMenuAction("open-settings"),
+                click: () => dispatchMenuAction({ type: "open-settings" }),
               },
               { type: "separator" as const },
             ]),
@@ -1252,13 +1449,45 @@ async function bootstrap(): Promise<void> {
   process.env.T3CODE_DESKTOP_WS_URL = backendWsUrl;
   writeDesktopLogHeader(`bootstrap resolved websocket url=${backendWsUrl}`);
 
+  await startDesktopControlServer();
+  await writeDesktopRuntimeManifest();
   registerIpcHandlers();
   writeDesktopLogHeader("bootstrap ipc handlers registered");
   startBackend();
   writeDesktopLogHeader("bootstrap backend start requested");
   mainWindow = createWindow();
   writeDesktopLogHeader("bootstrap main window created");
+  appBootstrapped = true;
+  flushPendingDesktopActions();
 }
+
+const gotSingleInstanceLock = app.requestSingleInstanceLock();
+
+if (!gotSingleInstanceLock) {
+  app.quit();
+} else {
+  app.on("second-instance", (_event, argv) => {
+    let handledExternalUrl = false;
+    for (const rawUrl of extractExternalUrlsFromArgv(argv)) {
+      handledExternalUrl = handleExternalUrl(rawUrl) || handledExternalUrl;
+    }
+    if (handledExternalUrl) {
+      focusExistingWindow();
+    }
+  });
+}
+
+for (const rawUrl of extractExternalUrlsFromArgv(process.argv)) {
+  handleExternalUrl(rawUrl);
+}
+
+app.on("open-url", (event, rawUrl) => {
+  event.preventDefault();
+  const handled = handleExternalUrl(rawUrl);
+  if (handled) {
+    focusExistingWindow();
+  }
+});
 
 app.on("before-quit", () => {
   isQuitting = true;
@@ -1266,12 +1495,18 @@ app.on("before-quit", () => {
   clearUpdatePollTimer();
   stopBackend();
   restoreStdIoCapture?.();
+  void closeDesktopControlServer();
+  void removeRunningInstanceManifestIfOwned({
+    manifestPath: runningInstanceManifestPath,
+    instanceId: desktopInstanceId,
+  });
 });
 
 app
   .whenReady()
   .then(() => {
     writeDesktopLogHeader("app ready");
+    registerExternalProtocolClient();
     configureAppIdentity();
     configureApplicationMenu();
     registerDesktopProtocol();
@@ -1304,6 +1539,11 @@ if (process.platform !== "win32") {
     clearUpdatePollTimer();
     stopBackend();
     restoreStdIoCapture?.();
+    void closeDesktopControlServer();
+    void removeRunningInstanceManifestIfOwned({
+      manifestPath: runningInstanceManifestPath,
+      instanceId: desktopInstanceId,
+    });
     app.quit();
   });
 
@@ -1314,6 +1554,11 @@ if (process.platform !== "win32") {
     clearUpdatePollTimer();
     stopBackend();
     restoreStdIoCapture?.();
+    void closeDesktopControlServer();
+    void removeRunningInstanceManifestIfOwned({
+      manifestPath: runningInstanceManifestPath,
+      instanceId: desktopInstanceId,
+    });
     app.quit();
   });
 }

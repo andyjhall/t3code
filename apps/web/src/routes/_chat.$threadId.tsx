@@ -1,11 +1,12 @@
 import { ThreadId } from "@t3tools/contracts";
 import { createFileRoute, useNavigate } from "@tanstack/react-router";
-import { Suspense, lazy, type ReactNode, useCallback, useEffect } from "react";
+import { Suspense, lazy, type ReactNode, useCallback, useEffect, useState } from "react";
 
 import ChatView from "../components/ChatView";
 import { useComposerDraftStore } from "../composerDraftStore";
 import { parseDiffRouteSearch, stripDiffSearchParams } from "../diffRouteSearch";
 import { useMediaQuery } from "../hooks/useMediaQuery";
+import { readNativeApi } from "../nativeApi";
 import { useStore } from "../store";
 import { Sheet, SheetPopup } from "../components/ui/sheet";
 import { Sidebar, SidebarInset, SidebarProvider, SidebarRail } from "~/components/ui/sidebar";
@@ -134,6 +135,7 @@ const DiffPanelInlineSidebar = (props: {
 
 function ChatThreadRouteView() {
   const threadsHydrated = useStore((store) => store.threadsHydrated);
+  const syncServerReadModel = useStore((store) => store.syncServerReadModel);
   const navigate = useNavigate();
   const threadId = Route.useParams({
     select: (params) => ThreadId.makeUnsafe(params.threadId),
@@ -144,6 +146,7 @@ function ChatThreadRouteView() {
     (store) => Object.hasOwn(store.draftThreadsByThreadId, threadId),
   );
   const routeThreadExists = threadExists || draftThreadExists;
+  const [resolvingThreadId, setResolvingThreadId] = useState<ThreadId | null>(null);
   const diffOpen = search.diff === "1";
   const shouldUseDiffSheet = useMediaQuery(DIFF_INLINE_LAYOUT_MEDIA_QUERY);
   const closeDiff = useCallback(() => {
@@ -171,13 +174,80 @@ function ChatThreadRouteView() {
       return;
     }
 
+    if (routeThreadExists) {
+      setResolvingThreadId((current) => (current === threadId ? null : current));
+      return;
+    }
+
+    if (resolvingThreadId === threadId) {
+      return;
+    }
+
+    const api = readNativeApi();
+    if (!api) {
+      void navigate({ to: "/", replace: true });
+      return;
+    }
+
+    let cancelled = false;
+    setResolvingThreadId(threadId);
+
+    void api.orchestration
+      .getSnapshot()
+      .then((snapshot) => {
+        if (cancelled) {
+          return;
+        }
+        syncServerReadModel(snapshot);
+
+        const snapshotThreadExists = snapshot.threads.some((thread) => thread.id === threadId);
+        const snapshotDraftThreadExists = Object.hasOwn(
+          useComposerDraftStore.getState().draftThreadsByThreadId,
+          threadId,
+        );
+        if (!snapshotThreadExists && !snapshotDraftThreadExists) {
+          void navigate({ to: "/", replace: true });
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          void navigate({ to: "/", replace: true });
+        }
+      })
+      .finally(() => {
+        if (!cancelled) {
+          setResolvingThreadId((current) => (current === threadId ? null : current));
+        }
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    navigate,
+    resolvingThreadId,
+    routeThreadExists,
+    syncServerReadModel,
+    threadId,
+    threadsHydrated,
+  ]);
+
+  useEffect(() => {
+    if (!threadsHydrated) {
+      return;
+    }
+
+    if (resolvingThreadId === threadId) {
+      return;
+    }
+
     if (!routeThreadExists) {
       void navigate({ to: "/", replace: true });
       return;
     }
-  }, [navigate, routeThreadExists, threadsHydrated, threadId]);
+  }, [navigate, resolvingThreadId, routeThreadExists, threadId, threadsHydrated]);
 
-  if (!threadsHydrated || !routeThreadExists) {
+  if (!threadsHydrated || !routeThreadExists || resolvingThreadId === threadId) {
     return null;
   }
 

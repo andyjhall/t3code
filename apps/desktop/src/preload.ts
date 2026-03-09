@@ -1,5 +1,5 @@
 import { contextBridge, ipcRenderer } from "electron";
-import type { DesktopBridge } from "@t3tools/contracts";
+import type { DesktopAppAction, DesktopBridge } from "@t3tools/contracts";
 
 const PICK_FOLDER_CHANNEL = "desktop:pick-folder";
 const CONFIRM_CHANNEL = "desktop:confirm";
@@ -11,6 +11,24 @@ const UPDATE_GET_STATE_CHANNEL = "desktop:update-get-state";
 const UPDATE_DOWNLOAD_CHANNEL = "desktop:update-download";
 const UPDATE_INSTALL_CHANNEL = "desktop:update-install";
 const wsUrl = process.env.T3CODE_DESKTOP_WS_URL ?? null;
+const menuActionListeners = new Set<(action: DesktopAppAction) => void>();
+const pendingMenuActions: DesktopAppAction[] = [];
+
+const notifyMenuActionListeners = (action: DesktopAppAction) => {
+  if (menuActionListeners.size === 0) {
+    pendingMenuActions.push(action);
+    return;
+  }
+
+  for (const listener of menuActionListeners) {
+    listener(action);
+  }
+};
+
+ipcRenderer.on(MENU_ACTION_CHANNEL, (_event: Electron.IpcRendererEvent, action: unknown) => {
+  if (typeof action !== "object" || action === null) return;
+  notifyMenuActionListeners(action as DesktopAppAction);
+});
 
 contextBridge.exposeInMainWorld("desktopBridge", {
   getWsUrl: () => wsUrl,
@@ -19,14 +37,15 @@ contextBridge.exposeInMainWorld("desktopBridge", {
   showContextMenu: (items, position) => ipcRenderer.invoke(CONTEXT_MENU_CHANNEL, items, position),
   openExternal: (url: string) => ipcRenderer.invoke(OPEN_EXTERNAL_CHANNEL, url),
   onMenuAction: (listener) => {
-    const wrappedListener = (_event: Electron.IpcRendererEvent, action: unknown) => {
-      if (typeof action !== "string") return;
-      listener(action);
-    };
-
-    ipcRenderer.on(MENU_ACTION_CHANNEL, wrappedListener);
+    menuActionListeners.add(listener as (action: DesktopAppAction) => void);
+    if (pendingMenuActions.length > 0) {
+      const queuedActions = pendingMenuActions.splice(0, pendingMenuActions.length);
+      for (const action of queuedActions) {
+        listener(action);
+      }
+    }
     return () => {
-      ipcRenderer.removeListener(MENU_ACTION_CHANNEL, wrappedListener);
+      menuActionListeners.delete(listener as (action: DesktopAppAction) => void);
     };
   },
   getUpdateState: () => ipcRenderer.invoke(UPDATE_GET_STATE_CHANNEL),

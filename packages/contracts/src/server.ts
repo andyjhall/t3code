@@ -64,6 +64,19 @@ export const ServerUpsertKeybindingResult = Schema.Struct({
 });
 export type ServerUpsertKeybindingResult = typeof ServerUpsertKeybindingResult.Type;
 
+export const ServerOpenProjectInput = Schema.Struct({
+  workspaceRoot: TrimmedNonEmptyString,
+});
+export type ServerOpenProjectInput = typeof ServerOpenProjectInput.Type;
+
+export const ServerOpenProjectResult = Schema.Struct({
+  projectId: TrimmedNonEmptyString,
+  threadId: TrimmedNonEmptyString,
+  workspaceRoot: TrimmedNonEmptyString,
+  createdProject: Schema.Boolean,
+});
+export type ServerOpenProjectResult = typeof ServerOpenProjectResult.Type;
+
 export const ServerConfigUpdatedPayload = Schema.Struct({
   issues: ServerConfigIssues,
   providers: ServerProviderStatuses,
